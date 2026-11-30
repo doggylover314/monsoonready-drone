@@ -157,10 +157,24 @@ a working flight. Filming moves to the nearby field.
   ALL git commands are pre-authorised. Every command the user
   needs to run goes in batched blocks at the END of the reply: ONE block PER
   MACHINE, labeled BOARD or LAPTOP in bold above the block, never mixed.
-  NEVER prefix laptop commands with `cd "/media/sleuther/Stuff/Robu AI
+  NEVER prefix laptop commands with `cd "/home/sleuther/Stuff/Coding/Robu AI
   Challenge"` (user, 2026-08-06, emphatic): he knows his working directory
   and the repeated cd is noise. Give the bare command with repo-relative
   paths (e.g. `./python tools/parameters.py push`)
+  ANYTHING THAT TALKS TO THE PIXHAWK IS A **BOARD** COMMAND (user, 2026-08-22,
+  after being told twice): parameters.py, level_cal.py, bench.py,
+  wiring_check.py, check_log.py on a fresh .bin. The Pixhawk lives on the UNO
+  Q's USB and unplugging it to reach the laptop is slower and costs a
+  reconnect, so he runs Pixhawk CLI work FROM THE BOARD. Do not put those in a
+  LAPTOP block. What genuinely stays on the laptop: git, SITL, training, and
+  hardware physically plugged into the laptop (the SiK GROUND radio, a Pixhawk
+  deliberately moved there for QGC). When a block is laptop-side because the
+  DEVICE is there, say so in one clause, or it reads as the same mistake again.
+  NEVER PUT `./git-pull` IN A LAPTOP BLOCK FOR CHANGES THE ASSISTANT JUST MADE
+  (user, 2026-08-22): the edits happen ON this laptop and are committed from
+  it, so the working tree already has them and the pull is pure noise. Pull on
+  the laptop ONLY to collect Raghav's work, and say that is why. The BOARD is
+  the machine that actually needs `./git-pull` before running anything new.
   (2026-08-01: a mixed block was pasted wholesale into the board shell and
   every laptop command errored). A command
   that starts a server (SITL, Flask) needs its own terminal; never chain one
@@ -183,7 +197,7 @@ a working flight. Filming moves to the nearby field.
   /etc/cloudflared; needs board internet at viewing time). Mission data =
   per-flight JSONL from uno_q/missionlog.py under ~/monsoonready_data;
   schema changes happen in missionlog.py ONLY. Dashboard is read-only.
-- Laptop SITL lives at /media/sleuther/Stuff/ardupilot-SITL (Copter-4.7.0
+- Laptop SITL lives at /home/sleuther/Stuff/ardupilot-SITL (Copter-4.7.0
   tag, .venv inside it); project-agnostic SITL files stay in that folder,
   never in this repo.
 

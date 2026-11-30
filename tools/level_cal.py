@@ -3,36 +3,38 @@
 
     ~/python ~/monsoonready-drone/tools/level_cal.py
 
-WHY THIS EXISTS (2026-08-22): QGC's bulk parameter download fails over the
+Why this exists (2026-08-22): QGC's bulk parameter download fails over the
 degraded SiK radio, so the "Level Horizon" button in QGC never becomes
-usable. But levelling is not a parameter download: it is ONE command,
+usable. But levelling is not a parameter download, it is a single command,
 MAV_CMD_PREFLIGHT_CALIBRATION with param5=2, which ArduPilot answers by
 computing the current tilt and folding it into AHRS_TRIM_X/Y (verified against
 ArduPilot's GCS handler and MAVProxy's `ahrstrim`, which sends 0,0,0,0,2,0,0).
-It travels over the board's reliable Pixhawk USB link, so the SiK problem does
-not touch it.
+It travels over the board's reliable Pixhawk USB link, so the SiK problem
+never touches it.
 
-WHAT IT FIXES: logs 47-50 (2026-08-21) showed the aircraft resting at a
+What it fixes: logs 47-50 (2026-08-21) showed the aircraft resting at a
 standing -1 to -2 deg pitch in every session. The roll controller integrated
 that error while the throttle sat part-way up on the ground, then applied the
 whole wound-up correction the instant the aircraft got light, which is the
-tilt Raghav felt on the attempted take-off. Levelling zeroes the MOUNT part of
-that standing error. The rest is procedural (brisk continuous throttle to
-lift-off, no dwelling at partial throttle).
+tilt Raghav felt on the attempted take-off. Levelling zeroes the mount's
+share of that standing error; the rest is procedural (brisk continuous
+throttle to lift-off, no dwelling at partial throttle).
 
-THE ONE RULE THAT MATTERS: the FRAME must be physically level and still when
-you run this, checked with a bubble/phone level on the booms, NOT the table.
-The command bakes whatever tilt it sees into the trim, so running it on a
-tilted frame makes the aircraft worse, not better. Run it ONCE; the before/after
-trim it prints is the proof it worked.
+The one rule that matters: the frame must be physically level and still
+while this runs, checked with a bubble or phone level on the booms, not on
+the table. The command bakes whatever tilt it sees straight into the trim,
+so running it on a tilted frame makes the aircraft worse, not better. Run it
+a single time; the before/after trim it prints is the proof it worked.
 
-No reboot needed: AHRS_TRIM is used live. Disarmed only (ArduPilot refuses
-calibration while armed; this refuses first, with a clearer message).
+No reboot needed, AHRS_TRIM is used live. Disarmed only: ArduPilot refuses
+calibration while armed, and this checks first so the refusal comes with a
+clearer message.
 """
 
 import math
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -40,7 +42,7 @@ from pymavlink import mavutil                                    # noqa: E402
 from mavlink_link import connect, send_and_ack, drain_statustext  # noqa: E402
 from parameters import await_param                              # noqa: E402
 
-TRIMS = ('AHRS_TRIM_X', 'AHRS_TRIM_Y')      # roll, pitch, in RADIANS
+TRIMS = ('AHRS_TRIM_X', 'AHRS_TRIM_Y')      # roll, pitch, in radians
 CONSTRAIN_DEG = 10.0                          # ArduPilot's own trim ceiling
 
 
@@ -54,12 +56,25 @@ def read_trim(m, name):
     return None
 
 
-def is_armed(m):
-    """One fresh heartbeat's armed bit, or None if none arrives."""
-    hb = m.recv_match(type='HEARTBEAT', blocking=True, timeout=3)
-    if hb is None:
-        return None
-    return bool(hb.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+def is_armed(m, timeout=3.0):
+    """The autopilot's armed bit, or None if no autopilot heartbeat arrives.
+
+    Filtered to component 1. The ESP32 obstacle module heartbeats as
+    component 195 on the same bus and ArduPilot forwards it; an
+    onboard-controller heartbeat never sets the armed bit, so accepting
+    any heartbeat read "disarmed" on an armed aircraft. Same component-195
+    race as the 2026-08-15 mode-map bug.
+    """
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        hb = m.recv_match(type='HEARTBEAT', blocking=True, timeout=1)
+        if hb is None:
+            continue
+        if hb.get_srcComponent() != mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1:
+            continue
+        return bool(hb.base_mode
+                    & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+    return None
 
 
 def show(label, x, y):

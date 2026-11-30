@@ -2,10 +2,11 @@
 """Camera + ONNX inference in a process of its own (2026-08-01 split).
 
 Measured on the board: yolo26n blocks 511ms per frame, yolo26s 1518ms. Run
-in-process (the old way) that is time the single-threaded mission loop is
-not pumping MAVLink and not noticing a pilot override. Run here, the mission
-loop never blocks: this process captures, infers, and atomically rewrites
-one small JSON file; FileDetector in the mission process reads it.
+in-process (the old way), and that is time the single-threaded mission loop
+is not pumping MAVLink and not noticing a pilot override. Run here instead
+and the mission loop never blocks: this process captures, infers, and
+atomically rewrites one small JSON file; FileDetector in the mission process
+reads it.
 
     ~/venv/bin/python uno_q/detect_worker.py --model models/best.onnx
 
@@ -13,16 +14,16 @@ run_mission.py launches this itself (and reuses an already-running one, so
 starting it by hand first is fine too). It owns the camera exclusively; do
 not run it and an --inline-detector mission at the same time.
 
-THE PHOTO PIPELINE (user spec 2026-08-16). The camera stays open for the
+The photo pipeline (user spec 2026-08-16). The camera stays open for the
 whole run and capture is paced by inference, one frame in hand at a time:
 the next frame is grabbed as soon as the previous one's processing cycle
 completes, so there is never an idle gap and never a backlog (the V4L2
 buffer is pinned to 1 and flushed before every read, so a grab always
 returns the freshest frame, not a stale queued one). Every captured frame
 is saved full-resolution to --photo-dir as future training data; the folder
-is capped at --photo-cap-gb with the OLDEST photos deleted first.
+is capped at --photo-cap-gb with the oldest photos deleted first.
 
-MANUAL PHOTOS (dashboard button): the dashboard writes a request file
+Manual photos (dashboard button): the dashboard writes a request file
 (MANUAL_REQ) whose content is the target directory; this loop notices it,
 saves the current frame there, and answers in MANUAL_DONE with the saved
 path. Manual photos are never inferred on and never counted; they are only
@@ -30,7 +31,7 @@ saved and shown.
 
 Output file contract (all FileDetector relies on):
   seq        increments every cycle; unchanged seq = nothing new
-  t_frame    time.time() at CAPTURE (not after inference), for telemetry
+  t_frame    time.time() at capture (not after inference), for telemetry
              pairing in the mission process (same machine, same clock)
   w, h       frame size, so geometry mismatches are still caught
   rows       [x1,y1,x2,y2,conf] per detection at/above --conf, letterbox space
@@ -45,7 +46,7 @@ heartbeat that tells the mission process this worker is alive.
 Writes go to a temp file then os.replace(), which is atomic on the same
 filesystem: the reader sees the old payload or the new one, never half.
 Default output is under /tmp (tmpfs) so the once-per-cycle writes never
-touch the eMMC; photos DO go to the eMMC, deliberately, they are the point.
+touch the eMMC; photos do go to the eMMC, deliberately: they are the point.
 
 A dead camera is reported every cycle but never retried automatically
 (user, 2026-08-16: diagnosis belongs to the dashboard's test button, not to
@@ -67,6 +68,8 @@ DEFAULT_OUT = '/tmp/monsoonready_det.json'
 DEFAULT_PHOTO_DIR = '~/monsoonready_data/photos'
 DEFAULT_MANUAL_DIR = '~/monsoonready_data/manual_photos'
 MANUAL_REQ = '/tmp/monsoonready_manual_photo'
+# Manual-photo targets are confined to this tree (MANUAL_REQ is world-writable).
+DATA_ROOT = '~/monsoonready_data'
 MANUAL_DONE = '/tmp/monsoonready_manual_photo_done'
 CAP_CHECK_EVERY = 100          # photos between folder-size enforcements
 
@@ -74,7 +77,7 @@ CAP_CHECK_EVERY = 100          # photos between folder-size enforcements
 def save_annotated(save_dir, seq, frame, rows, w, h):
     """Write the frame with its detection boxes drawn on it.
 
-    The boxes come back from the model in LETTERBOX space (the padded 640
+    The boxes come back from the model in letterbox space (the padded 640
     square), so they have to be un-padded and un-scaled before they mean
     anything about the real image; camera_geom.letterbox_to_frame is the same
     conversion the flight code uses to locate a puddle, reused here so the
@@ -98,7 +101,7 @@ def save_annotated(save_dir, seq, frame, rows, w, h):
 
 def write_atomic(path, payload):
     tmp = path + '.tmp'
-    with open(tmp, 'w') as f:
+    with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(payload, f)
     os.replace(tmp, path)
 
@@ -111,7 +114,7 @@ def stamp_name(seq):
 
 
 def enforce_cap(photo_dir, cap_bytes, log):
-    """Delete OLDEST photos until the folder is back under cap_bytes.
+    """Delete the oldest photos until the folder is back under cap_bytes.
     Oldest by mtime, which is capture order. Never touches non-jpg files."""
     files = []
     total = 0
@@ -141,30 +144,55 @@ def enforce_cap(photo_dir, cap_bytes, log):
 
 
 def manual_photo_requested():
-    """Target dir if the dashboard asked for a manual photo, else None."""
+    """Target dir if the dashboard asked for a manual photo, else None.
+
+    MANUAL_REQ lives in /tmp and is world-writable, so its contents are not
+    trusted as a path: anything outside the data directory falls back to the
+    default rather than being created and written to.
+    """
     try:
-        with open(MANUAL_REQ) as f:
+        with open(MANUAL_REQ, encoding='utf-8') as f:
             target = f.read().strip()
     except OSError:
         return None
-    return target or os.path.expanduser(DEFAULT_MANUAL_DIR)
+    fallback = os.path.expanduser(DEFAULT_MANUAL_DIR)
+    if not target:
+        return fallback
+    root = os.path.realpath(os.path.expanduser(DATA_ROOT))
+    want = os.path.realpath(os.path.expanduser(target))
+    if want == root or want.startswith(root + os.sep):
+        return want
+    return fallback
 
 
 def take_manual_photo(cv2, frame, target_dir, seq, log):
+    """Answer one manual-photo request. Never raises.
+
+    This runs on the worker's main loop with nothing catching it above, so
+    an escaping exception killed the worker outright: the detector then went
+    stale and the survey aborted blind, while the dashboard's photo button
+    waited forever for a reply file that was never written. Every exit now
+    clears the request and writes a reply.
+    """
     try:
         os.makedirs(target_dir, exist_ok=True)
         path = os.path.join(target_dir, 'manual_' + stamp_name(seq))
-        cv2.imwrite(path, frame)
+        if not cv2.imwrite(path, frame):
+            raise OSError(f'imwrite refused to write {path}')
         reply = {'ok': True, 'path': path}
         log(f'[worker] manual photo saved: {path}')
-    except OSError as exc:
-        reply = {'ok': False, 'error': str(exc)}
-        log.error(f'manual photo FAILED: {exc}')
-    try:
-        os.remove(MANUAL_REQ)
-    except OSError:
-        pass
-    write_atomic(MANUAL_DONE, reply)
+    except Exception as exc:                            # noqa: BLE001
+        reply = {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
+        log.error(f'manual photo FAILED: {type(exc).__name__}: {exc}')
+    finally:
+        try:
+            os.remove(MANUAL_REQ)
+        except OSError:
+            pass
+        try:
+            write_atomic(MANUAL_DONE, reply)
+        except Exception as exc:                        # noqa: BLE001
+            log.error(f'manual photo reply could not be written: {exc}')
 
 
 def main():
@@ -175,7 +203,9 @@ def main():
                          "mode flights use; /dev/video numbers are an "
                          "enumeration race, see camera.py). An integer or "
                          "/dev/videoN pins a node for bench work.")
-    ap.add_argument('--conf', type=float, default=0.5)
+    # Matches run_mission.py and dashboard.py; a mismatch here silently
+    # filters out rows the mission would have accepted.
+    ap.add_argument('--conf', type=float, default=0.25)
     ap.add_argument('--out', default=DEFAULT_OUT)
     ap.add_argument('--photo-dir', default=DEFAULT_PHOTO_DIR,
                     help='every captured frame is saved here full-res as '
@@ -207,10 +237,11 @@ def main():
         cam_error = str(exc)
         log.error(f'camera did not open: {cam_error}')
 
-    # OnnxDetector is used as engine only (infer_rows): no telemetry, no
-    # dedup, no geometry here. Site logic stays in the mission process, which
-    # is the only place the telemetry to do it lives. frame_source is OUR cap
-    # so this loop keeps direct access to the raw frame for the photo saves.
+    # OnnxDetector here is just the inference engine (infer_rows): no
+    # telemetry, no dedup, no geometry. That logic stays in the mission
+    # process, the only place with the telemetry to run it. frame_source is
+    # our own capture object, so this loop still gets direct access to the
+    # raw frame for the photo saves.
     def grab():
         cap.grab()                       # flush the 1-deep buffer: freshest
         ok, frame = cap.read()
@@ -238,14 +269,16 @@ def main():
                 if not grab_fail_logged:
                     log.error(f'camera stopped giving frames: {err}')
                     grab_fail_logged = True
-            payload = {'seq': seq, 't_frame': t0, 'camera_ok': False,
+            payload = {'seq': seq, 't_frame': t0, 'conf': args.conf,
+                       'camera_ok': False,
                        'w': None, 'h': None, 'rows': [], 'error': err}
             write_atomic(out, payload)
             time.sleep(1.0)              # report cadence, not a retry
             continue
         grab_fail_logged = False
         t_frame, w, h, rows, frame = res
-        payload = {'seq': seq, 't_frame': t_frame, 'camera_ok': True,
+        payload = {'seq': seq, 't_frame': t_frame, 'conf': args.conf,
+                   'camera_ok': True,
                    'w': w, 'h': h,
                    # Blur metric for every frame, detection or not (see
                    # OnnxDetector.infer_rows). Nothing acts on it yet; it is
@@ -254,9 +287,12 @@ def main():
                    'sharpness': getattr(det, 'last_sharpness', None),
                    'rows': [[float(v) for v in r[:5]] for r in rows]}
 
+        # Counted whether or not the write worked: on a full disk every
+        # write fails, and the counter is the only thing that triggers
+        # enforce_cap, which is the only thing that frees space.
+        photos_since_check += 1
         try:
             cv2.imwrite(os.path.join(photo_dir, stamp_name(seq)), frame)
-            photos_since_check += 1
         except (OSError, cv2.error) as exc:
             log.error(f'photo save failed: {exc}')
         if photos_since_check >= CAP_CHECK_EVERY:
